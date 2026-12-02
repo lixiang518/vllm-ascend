@@ -30,7 +30,10 @@ from vllm_ascend.ops.triton.quantize_indexer_query import (
     _QUANTIZE_INDEXER_QUERY_KERNEL,
     quantize_indexer_query,
 )
-from vllm_ascend.ops.triton.quantize_mxfp4_indexer import quantize_mxfp4_indexer
+from vllm_ascend.ops.triton.quantize_mxfp4_indexer import (
+    _QUANTIZE_MXFP4_INDEXER_BATCHED_KERNEL,
+    quantize_mxfp4_indexer,
+)
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
 from vllm_ascend.worker.device_metadata import (
     DeviceMetadataStage,
@@ -71,6 +74,8 @@ class DeepseekV41Indexer(nn.Module):
         # holds the registry window open during model construction.
         register_indexer_warmup(self.index_topk, compress_ratio, vllm_config)
         _QUANTIZE_INDEXER_QUERY_KERNEL.register_warmup(vllm_config)
+        if self.packed_cache_ops is not None:
+            _QUANTIZE_MXFP4_INDEXER_BATCHED_KERNEL.register_warmup(vllm_config)
         self.softmax_scale = self.width**-0.5
         self.weights_scale = self.softmax_scale * self.n_heads**-0.5
         self.wq_b = ReplicatedLinear(
@@ -98,9 +103,16 @@ class DeepseekV41Indexer(nn.Module):
             and self.weights_proj.weight.dtype == torch.bfloat16
             and main_q_projection.can_share_mxfp8_input(self.wq_b, group_size=32)
         ):
-            from ops.indexer_prologue_qw_vllm import indexer_prologue_qw  # type: ignore[import-not-found]
+            try:
+                from ops.indexer_prologue_qw_vllm import indexer_prologue_qw  # type: ignore[import-not-found]
+            except ModuleNotFoundError as exc:
+                if exc.name != "ops.indexer_prologue_qw_vllm":
+                    raise
+                from vllm.logger import logger
 
-            self.fused_prologue_qw = indexer_prologue_qw
+                logger.warning_once("Indexer QW DSL is absent; using the validated separate projection path.")
+            else:
+                self.fused_prologue_qw = indexer_prologue_qw
         if owns_k:
             self.wk = nn.Linear(
                 config.head_dim,
