@@ -16,8 +16,9 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import VllmConfig
+from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.forward_context import get_forward_context
+from vllm.logger import logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backend import (
@@ -47,12 +48,15 @@ from vllm_ascend.core.kv_cache_interface import (
     get_kv_cache_compression_ratio,
 )
 from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
+from vllm_ascend.models.deepseek_v41.small_head_config import physical_query_heads
 from vllm_ascend.ops.rope_dsv4 import (
     get_cos_and_sin_dsa,
     get_full_cos_and_sin_dsa_for_layer,
 )
 from vllm_ascend.ops.triton.c2_ring_metadata import build_c2_ring_metadata
+from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
 from vllm_ascend.utils import (
     get_potential_max_tokens,
     npu_stream_switch,
@@ -66,6 +70,10 @@ from vllm_ascend.worker.device_metadata import (
 )
 
 V41_METADATA_BUFFER_SIZE = 1024
+Q_NORM_QUANT_DECODE_ROWS = (1, 7, 8, 16, 32)
+Q_NORM_QUANT_DRAFT_ROWS = (14,)
+Q_NORM_QUANT_WIDTH = 1280
+Q_NORM_QUANT_GROUP_SIZE = 32
 
 
 @eager_break_during_capture
@@ -237,6 +245,7 @@ class AscendDSAV41Metadata(AttentionMetadata):
     replay_cache_offsets: torch.Tensor | None = None
     smla_metadata: torch.Tensor | None = None
     a5_smla_plans: dict[int, torch.Tensor] | None = None
+    a5_smla_physical_heads: int | None = None
     qli_metadata: torch.Tensor | None = None
     cmp_residual: torch.Tensor | None = None
     c2_ring_metadata: torch.Tensor | None = None
@@ -364,6 +373,12 @@ class AscendDSAV41Impl:
 
     def __init__(self, prefix, role, topology, long_kv_source_prefix, index_k_source_prefix):
         self.multistream_dsv4_dsa_overlap = get_ascend_config().multistream_dsv4_dsa_overlap
+        self._q_norm_quant_eligible = None
+        self._q_norm_quant_warmed = False
+        self._q_norm_quant_used = False
+        self._physical_sinks = None
+        self._padded_query = None
+        self._draft_dispatch_seen = set()
         self.prefix = prefix
         self.layer_name = f"{prefix}.attn"
         self.role = role
@@ -441,6 +456,125 @@ class AscendDSAV41Impl:
     def _prepare_inputs_and_caches(self, attn, hidden_states, metadata, metadata_by_prefix):
         return self._preprocess(attn, hidden_states, metadata, metadata)
 
+    def _supports_query_norm_quant(self, attn):
+        """Fuse when consumers can use the quantized QR without a BF16 copy."""
+        if self._q_norm_quant_eligible is None:
+            norm = attn.q_norm
+            wrapper = attn.dsa_attn.dsa_attn.impl.cv_wq_b
+            scheme = wrapper._mxfp8_quant_method
+            config = get_current_vllm_config()
+            self._q_norm_quant_eligible = bool(
+                config.compilation_config.pass_config.fuse_norm_quant
+                and config.lora_config is None
+                and (
+                    not (self.role.has_long_context and self.role.is_index_source)
+                    or getattr(attn.indexer, "fused_prologue_qw", None) is not None
+                )
+                and get_current_hardware_profile().supports(HardwareCapability.DYNAMIC_MX_QUANT_FUSION)
+                and hasattr(torch.ops.npu, "npu_rms_norm_dynamic_mx_quant")
+                and scheme is not None
+                and scheme.group_size == Q_NORM_QUANT_GROUP_SIZE
+                and scheme.dynamic_mx_quant_scale_alg == DynamicMXQuantScaleAlg.MAX_EXPONENT
+                and not wrapper._has_communication
+                and tuple(getattr(attn.wq_b, "mxfp8_tp_padding", (0, 0))) == (0, 0)
+                and norm.weight.dtype == torch.bfloat16
+                and norm.weight.numel() == Q_NORM_QUANT_WIDTH
+                and (getattr(norm, "bias", None) is None or not getattr(norm, "bias_loaded", True))
+            )
+            logger.info(
+                "V41 query norm/quant selection: %s eligible=%s qr_consumer=%s dtype=%s scheme=%s group=%s comm=%s",
+                self.prefix,
+                self._q_norm_quant_eligible,
+                self.role.has_long_context and self.role.is_index_source,
+                norm.weight.dtype,
+                type(scheme).__name__,
+                getattr(scheme, "group_size", None),
+                wrapper._has_communication,
+            )
+        return self._q_norm_quant_eligible
+
+    def _warmup_query_norm_quant(self, attn):
+        """Warm the native operation before capture without consuming model RNG."""
+        if self._q_norm_quant_warmed or not self._supports_query_norm_quant(attn):
+            return
+        qualified_rows = Q_NORM_QUANT_DECODE_ROWS
+        if getattr(attn, "is_dspark_draft", False):
+            qualified_rows += Q_NORM_QUANT_DRAFT_ROWS
+        for rows in qualified_rows:
+            qa = torch.zeros(rows, Q_NORM_QUANT_WIDTH, dtype=torch.bfloat16, device=attn.q_norm.weight.device)
+            torch.ops.npu.npu_rms_norm_dynamic_mx_quant(
+                qa,
+                attn.q_norm.weight,
+                epsilon=attn.q_norm.variance_epsilon,
+                scale_alg=DynamicMXQuantScaleAlg.MAX_EXPONENT,
+                dst_type=torch.float8_e4m3fn,
+            )
+        self._q_norm_quant_warmed = True
+        logger.info("V41 query norm/quant prepared: %s", self.prefix)
+
+    def _prepare_attention_padding(self, attn):
+        """Reserve per-layer padding before KV profiling and graph capture."""
+        logical_heads = attn.n_local_heads
+        physical_heads = physical_query_heads(logical_heads)
+        if logical_heads == physical_heads:
+            return
+        if self._physical_sinks is None:
+            self._physical_sinks = attn.attn_sink.new_zeros(physical_heads)
+            self._padded_query = torch.zeros(
+                max(Q_NORM_QUANT_DECODE_ROWS),
+                physical_heads,
+                attn.head_dim,
+                dtype=torch.bfloat16,
+                device=attn.attn_sink.device,
+            )
+        # Profiling can run again; refresh values without changing graph addresses.
+        self._physical_sinks[:logical_heads].copy_(attn.attn_sink.detach())
+
+    def _can_fuse_query_norm_quant(self, attn, qa, metadata):
+        return (
+            (metadata.num_prefills == 0 or getattr(attn, "is_dspark_draft", False))
+            and (
+                qa.shape[0] in Q_NORM_QUANT_DECODE_ROWS
+                or (getattr(attn, "is_dspark_draft", False) and qa.shape[0] in Q_NORM_QUANT_DRAFT_ROWS)
+            )
+            and qa.dtype == torch.bfloat16
+            and self._supports_query_norm_quant(attn)
+        )
+
+    def _fused_query_norm_quant(self, attn, qa):
+        quantized, scale, _ = torch.ops.npu.npu_rms_norm_dynamic_mx_quant(
+            qa,
+            attn.q_norm.weight,
+            epsilon=attn.q_norm.variance_epsilon,
+            scale_alg=DynamicMXQuantScaleAlg.MAX_EXPONENT,
+            dst_type=torch.float8_e4m3fn,
+        )
+        if not self._q_norm_quant_used:
+            self._q_norm_quant_used = True
+            logger.info("V41 query norm/quant first decode: %s, rows=%s", self.prefix, qa.shape[0])
+        return quantized, scale
+
+    def _project_query(self, attn, hidden_states, metadata):
+        qa = attn.wq_a(hidden_states)
+        if self._can_fuse_query_norm_quant(attn, qa, metadata):
+            quantized, scale = self._fused_query_norm_quant(attn, qa)
+            wrapper = attn.dsa_attn.dsa_attn.impl.cv_wq_b
+            q = wrapper.matmul(quantized, scale, bias=attn.wq_b.bias)
+            qr = (
+                (quantized, scale)
+                if self.role.is_index_source and getattr(attn.indexer, "fused_prologue_qw", None) is not None
+                else None
+            )
+        else:
+            qr = attn.q_norm(qa)
+            if self.role.is_index_source and attn.indexer.fused_prologue_qw is not None:
+                projection = attn.dsa_attn.dsa_attn.impl.cv_wq_b
+                qr = projection.quantize(qr)
+                q = projection.matmul(*qr, bias=attn.wq_b.bias)
+            else:
+                q = attn.wq_b(qr)
+        return q.unflatten(-1, (-1, attn.head_dim)), qr
+
     def _preprocess(self, attn, hidden_states, local_metadata, global_metadata):
         """Prepare rank-local queries and replicated caches.
 
@@ -457,13 +591,7 @@ class AscendDSAV41Impl:
             q, qr = self._multistream_qkv(attn, hidden_states, cos, sin, local_metadata.swa)
         else:
             if hidden_states.shape[0]:
-                qr = attn.q_norm(attn.wq_a(hidden_states))
-                if self.role.is_index_source and attn.indexer.fused_prologue_qw is not None:
-                    projection = attn.dsa_attn.dsa_attn.impl.cv_wq_b
-                    qr = projection.quantize(qr)
-                    q = projection.matmul(*qr, bias=attn.wq_b.bias).unflatten(-1, (-1, attn.head_dim))
-                else:
-                    q = attn.wq_b(qr).unflatten(-1, (-1, attn.head_dim))
+                q, qr = self._project_query(attn, hidden_states, local_metadata.swa)
                 kv = self._project_kv(attn, hidden_states, cos, sin)
             else:
                 q = qr = None
@@ -589,8 +717,12 @@ class AscendDSAV41Impl:
             aux_stream.wait_event(part2_start)
             kv = wkv.matmul(kv_quant, kv_scale, bias=attn.wkv.bias)
             kv_matmul_done = aux_stream.record_event()
-        qr = attn.q_norm(q_a)
-        q_b_quant, q_b_scale = wq_b.quantize(qr)
+        if self._can_fuse_query_norm_quant(attn, q_a, swa_metadata):
+            q_b_quant, q_b_scale = self._fused_query_norm_quant(attn, q_a)
+            qr = None
+        else:
+            qr = attn.q_norm(q_a)
+            q_b_quant, q_b_scale = wq_b.quantize(qr)
 
         # Part 3: Q_b matmul (Cube) overlaps KV norm and RoPE (Vector).
         # A5 prefill/mixed cache publication follows the stream join below.
@@ -741,6 +873,14 @@ class AscendDSAV41Impl:
                 compressed_lengths=compressed_lengths,
                 window_size=attn.window_size,
                 sinks=attn.attn_sink,
+                padded_sinks=self._physical_sinks,
+                query_buffer=(
+                    self._padded_query[: q.shape[0]]
+                    if self._padded_query is not None
+                    and q.shape[0] <= self._padded_query.shape[0]
+                    and q.dtype == self._padded_query.dtype
+                    else None
+                ),
                 softmax_scale=attn.softmax_scale,
             )
         has_compressed = self.role.compress_ratio in (1, 2)
@@ -815,7 +955,28 @@ class AscendDSAV41Impl:
         if output is None:
             output = torch.empty_like(hidden_states)
         forward_context = get_forward_context()
+        if getattr(attn, "is_dspark_draft", False):
+            draft_metadata = (
+                forward_context.attn_metadata[self.swa_prefix] if forward_context.attn_metadata is not None else None
+            )
+            dispatch = (
+                hidden_states.shape[0],
+                None if draft_metadata is None else draft_metadata.num_actual_tokens,
+                None if draft_metadata is None else draft_metadata.num_prefills,
+            )
+            if dispatch not in self._draft_dispatch_seen:
+                self._draft_dispatch_seen.add(dispatch)
+                logger.info(
+                    "V41 draft dispatch: %s hidden_rows=%s actual_rows=%s prefills=%s",
+                    self.prefix,
+                    *dispatch,
+                )
         if forward_context.attn_metadata is None:
+            from vllm_ascend.ops.attn_epilogue_950.v41_epilogue_integration import prepare_epilogue
+
+            self._warmup_query_norm_quant(attn)
+            self._prepare_attention_padding(attn)
+            prepare_epilogue(attn)
             projector = attn.dsa_attn.dsa_attn.impl
             output.zero_()
             if oproj_tp_enable():
@@ -846,11 +1007,16 @@ class AscendDSAV41Impl:
                 attn, positions, metadata, prepared_indexer=prepared_indexer
             )
             attention_output = self._forward_attention(attn, q, metadata, compressed_indices)
-            AscendDSAV41Impl._apply_rotary(attn, attention_output, cos, sin, inverse=True)
+            from vllm_ascend.ops.attn_epilogue_950.v41_epilogue_integration import try_epilogue
+
+            fused_output = try_epilogue(attn, attention_output, cos, sin, output, metadata)
+            if not fused_output:
+                AscendDSAV41Impl._apply_rotary(attn, attention_output, cos, sin, inverse=True)
         else:
             heads = attn.n_local_heads
             attention_output = hidden_states.new_empty((0, heads, attn.head_dim))
-        self._project_output(attn, attention_output, hidden_states, projected=output)
+        if not num_tokens or not fused_output:
+            self._project_output(attn, attention_output, hidden_states, projected=output)
         maybe_save_kv_layer_to_connector(attn.v41_layer_name, attn.dsa_attn.swa_cache_layer.kv_cache)
         return output
 
@@ -1582,6 +1748,7 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
             if candidate_blocks and candidate_blocks * candidate_width - (candidate_width - 1) < index_topk:
                 raise ValueError("A5 shared MLA planning requires candidate coverage >= index_topk")
             req.a5_smla_plans = {}
+            req.a5_smla_physical_heads = physical_query_heads(n_local_heads)
             # Noncausal/replay masks may differ even at equal Q shapes.
             mask_key = (
                 id(req.ori_topk_length)
@@ -1593,7 +1760,9 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
             visible = None
             visible_submission = None
             for plan_ratio in ratios:
-                plan_key = f"smla:a5:w{self._window_size}:mask{mask_key}:c{plan_ratio}"
+                plan_key = (
+                    f"smla:a5:h{physical_query_heads(n_local_heads)}:w{self._window_size}:mask{mask_key}:c{plan_ratio}"
+                )
                 shared_plan = self.common_v41_smla_metadata.get(plan_key)
                 if shared_plan is not None:
                     req.a5_smla_plans[plan_ratio] = shared_plan
@@ -1656,7 +1825,7 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
                         ori,
                         cmp,
                         cu_seqlens_q=common.query_start_loc[: req.num_reqs + 1].int().contiguous(),
-                        num_heads_q=64,
+                        num_heads_q=physical_query_heads(n_local_heads),
                         num_heads_kv=1,
                         head_dim=512,
                         quant_mode=1,
