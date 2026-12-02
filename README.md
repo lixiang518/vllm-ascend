@@ -87,6 +87,41 @@ Please use the following recommended versions to get started quickly:
 | v0.30.0 | Latest stable version | See [QuickStart](https://docs.vllm.ai/projects/ascend/en/v0.30.0/quick_start.html) and [Installation](https://docs.vllm.ai/projects/ascend/en/v0.30.0/installation.html) for more details |
 | v0.23.0 | Stable version | See [QuickStart](https://docs.vllm.ai/projects/ascend/en/v0.23.0/quick_start.html) and [Installation](https://docs.vllm.ai/projects/ascend/en/v0.23.0/installation.html) for more details |
 
+## Ascend 950PR A5 build requirements
+
+The A5 DeepSeek V4.1 path in this branch loads its DSL operators from
+external packages. They are not part of this repository, so a deployment has
+to provide them.
+
+| Component | Provided by | Contents |
+|---|---|---|
+| `cannbot-dsl` | pip | The `cannbotdsl` namespace used by the kernels: `aot`, `ring_buffer`, `lang`, `ops`. |
+| `cannbot-arena-net-ops` | pip | The `ops` module: the MLA and indexer DSL kernels plus the prebuilt `ops/_native` providers. |
+| `ops_trial16` | a directory on `PYTHONPATH` | The 16-head pitched MLA variant: compute kernel, metadata kernel and its AICPU metadata binary. It is not published in any wheel and must be importable as a top-level module next to `ops`. |
+| AOT provider directory | a deployment asset | The compiled `mqsmla_pitched_h16` provider, registered through `cannbotdsl.aot.register_directory`. |
+
+Deployment details that must match the source tree:
+
+- `vllm_ascend/ops/packaged_attention.py` selects `ops_trial16` for the
+  16-head path and registers the AOT directory with an absolute path. Change
+  that path when the provider directory lives elsewhere.
+- A deployment that puts its own `ops` directory on `PYTHONPATH` shadows the
+  installed one. That directory has to extend its `__path__` to the installed
+  `ops` so the `_native` providers stay reachable.
+- The `ops_trial16` compute kernel, its metadata kernel and the AOT provider
+  must come from the same build. Mixing them makes the process reuse a stale
+  binary and shows up as a sudden drop in the speculative acceptance rate.
+- The indexer QW kernel `ops.indexer_prologue_qw_vllm` is optional. When it is
+  absent the indexer falls back to the separate projection path.
+
+Use a fresh `VLLM_CACHE_ROOT` for every build. Reusing a directory from
+another source tree loads cached kernels that do not match the current
+sources.
+
+See [the A5 validation record](docs/source/developer_guide/a5_034_validation.md)
+for the measured behaviour and the remaining deployment dependencies of this
+branch.
+
 ## Branch
 
 vllm-ascend has a main branch and a dev branch.

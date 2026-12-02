@@ -89,6 +89,29 @@ vLLM 昇腾插件 (`vllm-ascend`) 是一个由社区维护的让vLLM在 Huawei A
 | v0.30.0 | 最新正式/稳定版本 | 请查看[快速开始](https://docs.vllm.ai/projects/ascend/zh-cn/v0.30.0/quick_start.html)和[安装指南](https://docs.vllm.ai/projects/ascend/zh-cn/v0.30.0/installation.html)了解更多 |
 | v0.23.0 | 正式/稳定版本 | 请查看[快速开始](https://docs.vllm.ai/projects/ascend/zh-cn/v0.23.0/quick_start.html)和[安装指南](https://docs.vllm.ai/projects/ascend/zh-cn/v0.23.0/installation.html)了解更多 |
 
+## 昇腾950PR A5 构建要求
+
+本分支的 A5 DeepSeek V4.1 路径从外部算子包加载 DSL 算子。这些算子包不属于本仓库，
+部署时必须自行提供。
+
+| 组件 | 提供方式 | 内容 |
+|---|---|---|
+| `cannbot-dsl` | pip | kernel 使用的 `cannbotdsl` 命名空间：`aot`、`ring_buffer`、`lang`、`ops`。 |
+| `cannbot-arena-net-ops` | pip | `ops` 模块：MLA 与 indexer 的 DSL kernel，以及预编译的 `ops/_native` provider。 |
+| `ops_trial16` | `PYTHONPATH` 上的目录 | 16 头 pitched MLA 版本：compute kernel、metadata kernel 及其 AICPU metadata 二进制。它不在任何 wheel 中发布，必须作为与 `ops` 平级的顶层模块可被导入。 |
+| AOT provider 目录 | 部署资产 | 编译好的 `mqsmla_pitched_h16` provider，通过 `cannbotdsl.aot.register_directory` 注册。 |
+
+部署时以下细节必须与源码树保持一致：
+
+- `vllm_ascend/ops/packaged_attention.py` 在 16 头路径下选择 `ops_trial16`，并以绝对路径注册 AOT 目录。provider 目录位置不同时必须修改该路径。
+- 若部署在 `PYTHONPATH` 上放置自己的 `ops` 目录，它会遮蔽已安装的同名模块。该目录必须把自己的 `__path__` 扩展到已安装的 `ops`，否则 `_native` provider 将无法找到。
+- `ops_trial16` 的 compute kernel、metadata kernel 与 AOT provider 必须来自同一次构建。混用会让进程复用旧的算子二进制，表现为投机接受率骤降。
+- indexer QW kernel `ops.indexer_prologue_qw_vllm` 是可选的。缺失时 indexer 回退到独立的投影路径。
+
+每次构建都要使用全新的 `VLLM_CACHE_ROOT`。复用其它源码树的缓存目录会加载与当前源码不匹配的算子缓存。
+
+本分支的实测表现与其余部署依赖见 [A5 验证记录](docs/source/developer_guide/a5_034_validation.md)。
+
 ## 分支策略
 
 vllm-ascend有主干分支和开发分支。
