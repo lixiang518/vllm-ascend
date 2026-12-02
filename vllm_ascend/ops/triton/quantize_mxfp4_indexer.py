@@ -4,13 +4,22 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from typing import Any
+
 import torch
+from vllm.model_executor.warmup.jit_warmup import kernel_launcher
+from vllm.model_executor.warmup.jit_warmup_triton_helper import LaunchSpec, TritonWarmupTensor
 from vllm.triton_utils import tl, triton
+
+from vllm_ascend.ops.triton.ascend_jit_warmup import AscendTritonJitKernel
 
 _INDEXER_WIDTH = 128
 _GROUP_SIZE = 32
 _GROUP_COUNT = _INDEXER_WIDTH // _GROUP_SIZE
 _PACKED_WIDTH = _INDEXER_WIDTH // 2
+_BATCHED_MIN_ROWS = 4096
+_BATCHED_BLOCK_ROWS = 32
 
 
 @triton.jit
@@ -105,6 +114,62 @@ def _quantize_mxfp4_indexer_kernel(
     tl.store(data_ptr + row * (BLOCK_WIDTH // 2) + pair_offsets, packed)
 
 
+@triton.jit(do_not_specialize=["ROWS"])
+def _quantize_mxfp4_indexer_batched_kernel(input_ptr, data_ptr, scale_ptr, ROWS, BLOCK_ROWS: tl.constexpr):
+    # Prefix hits and chunk boundaries produce arbitrary row counts. Keeping
+    # ROWS dynamic lets all of them reuse one compiled kernel after warmup.
+    rows = tl.program_id(0) * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
+    groups = tl.arange(0, 4)
+    columns = tl.arange(0, 32)
+    offsets = rows[:, None, None] * 128 + groups[None, :, None] * 32 + columns[None, None, :]
+    values = tl.load(input_ptr + offsets, mask=rows[:, None, None] < ROWS, other=0).to(tl.float32)
+    amax = tl.max(tl.abs(values), axis=2)
+    exponent = _ceil_e8m0_scale_byte(tl.maximum(amax, 6.0 * 2.0**-126) / 6.0)
+    tl.store(scale_ptr + rows[:, None] * 4 + groups[None, :], exponent, mask=rows[:, None] < ROWS)
+    scale = (exponent << 23).to(tl.float32, bitcast=True)
+    pairs = tl.arange(0, 16)
+    even_offsets = rows[:, None, None] * 128 + groups[None, :, None] * 32 + pairs[None, None, :] * 2
+    even = (
+        tl.load(input_ptr + even_offsets, mask=rows[:, None, None] < ROWS, other=0).to(tl.float32) / scale[:, :, None]
+    )
+    odd = (
+        tl.load(input_ptr + even_offsets + 1, mask=rows[:, None, None] < ROWS, other=0).to(tl.float32)
+        / scale[:, :, None]
+    )
+    packed = (_fp4_e2m1_code(even) & 0x0F) | ((_fp4_e2m1_code(odd) & 0x0F) << 4)
+    out_offsets = rows[:, None, None] * 64 + groups[None, :, None] * 16 + pairs[None, None, :]
+    tl.store(data_ptr + out_offsets, packed, mask=rows[:, None, None] < ROWS)
+
+
+class QuantizeMxfp4IndexerBatchedKernel(AscendTritonJitKernel["QuantizeMxfp4IndexerBatchedKernel.CompileKey"]):
+    kernel = _quantize_mxfp4_indexer_batched_kernel
+
+    @dataclass(frozen=True)
+    class CompileKey:
+        dtype: torch.dtype
+
+    def dispatch(self, *, dtype: torch.dtype) -> QuantizeMxfp4IndexerBatchedKernel.CompileKey:
+        return self.CompileKey(dtype=dtype)
+
+    def get_warmup_keys(self, vllm_config: Any) -> list[QuantizeMxfp4IndexerBatchedKernel.CompileKey]:
+        return self._trace_dispatch(self.dispatch)(dtype=vllm_config.model_config.dtype)
+
+    def warmup_inputs(self, compile_key: QuantizeMxfp4IndexerBatchedKernel.CompileKey) -> dict[str, Any]:
+        return dict(
+            input=TritonWarmupTensor(compile_key.dtype, shape=(32, 128)),
+            data=TritonWarmupTensor(torch.uint8, shape=(32, 64)),
+            scale=TritonWarmupTensor(torch.uint8, shape=(32, 4)),
+            ROWS=32,
+        )
+
+    @kernel_launcher
+    def __call__(self, input: torch.Tensor, data: torch.Tensor, scale: torch.Tensor, ROWS: int) -> LaunchSpec:
+        return (triton.cdiv(ROWS, _BATCHED_BLOCK_ROWS),), dict(BLOCK_ROWS=_BATCHED_BLOCK_ROWS)
+
+
+_QUANTIZE_MXFP4_INDEXER_BATCHED_KERNEL = QuantizeMxfp4IndexerBatchedKernel()
+
+
 @triton.jit
 def _write_mxfp4_indexer_cache_kernel(
     input_ptr,
@@ -196,7 +261,11 @@ def quantize_mxfp4_indexer(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]
     rows = contiguous.numel() // _INDEXER_WIDTH
     data_i8 = torch.empty((rows, _PACKED_WIDTH), dtype=torch.int8, device=x.device)
     packed_scale = torch.empty((rows,), dtype=torch.int32, device=x.device)
-    if rows:
+    if rows >= _BATCHED_MIN_ROWS:
+        _QUANTIZE_MXFP4_INDEXER_BATCHED_KERNEL(
+            input=contiguous, data=data_i8.view(torch.uint8), scale=packed_scale.view(torch.uint8), ROWS=rows
+        )
+    elif rows:
         _quantize_mxfp4_indexer_kernel[(rows,)](
             contiguous,
             data_i8,
