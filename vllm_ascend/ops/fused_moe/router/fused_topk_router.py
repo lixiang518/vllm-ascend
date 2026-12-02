@@ -127,6 +127,10 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
         self._expert_pool_binding: LayerOffloadBinding | None = None
         # Model routing configuration (including capture) must be finalized before the first call.
         self._use_gating_top_k_with_map: bool | None = None
+        native_gate = getattr(torch.ops._C_ascend, "moe_gating_top_k_hash", None)
+        self._native_gating_map_supported = native_gate is not None and any(
+            arg.name == "expert_replica_routing_table" for arg in native_gate.default._schema.arguments
+        )
         self.routing_input_ids_buffer: torch.Tensor | None = None
         self.is_routing_input_ids_producer = False
 
@@ -173,6 +177,8 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
         return True
 
     def _can_fuse_gating_map(self) -> bool:
+        if not self._native_gating_map_supported:
+            return False
         if self.eplb_state is None or self.capture_fn is not None:
             return False
         if not enable_custom_op() or not hasattr(torch.ops._C_ascend, "moe_gating_top_k_hash"):
@@ -299,7 +305,11 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
                 bias_vl=bias_vl,
                 image_sentinel_lo=self.image_sentinel_lo,
                 image_sentinel_count=DEEPSEEK_V4_IMAGE_SENTINEL_COUNT,
-                expert_replica_routing_table=expert_replica_routing_table,
+                **(
+                    {"expert_replica_routing_table": expert_replica_routing_table}
+                    if self._native_gating_map_supported
+                    else {}
+                ),
             )
             return topk_weights.to(torch.float32), topk_ids.to(torch.int32 if indices_type is None else indices_type)
         norm_type = 0 if self.scoring_func == "softmax" else 1
