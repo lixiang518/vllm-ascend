@@ -20,8 +20,15 @@ import torch
 
 
 @cache
-def _get_dsl_ops(name: str):
+def _get_dsl_ops(name: str, query_heads: int = 64):
     """Load matching compute and metadata APIs from the operator package."""
+    if name == "mixed_quant_sparse_flash_mla" and query_heads == 16:
+        from cannbotdsl.aot import register_directory
+
+        register_directory("/root/bench950/opt-20261201/aot-pitched")
+        compute = import_module("ops_trial16.mixed_quant_sparse_flash_mla")
+        metadata = import_module("ops_trial16.mixed_quant_sparse_flash_mla_metadata")
+        return getattr(compute, name), getattr(metadata, f"{name}_metadata")
     suffix = "_dsl" if name in ("quant_lightning_indexer", "quant_sparse_lightning_indexer") else ""
     compute = import_module(f"ops.{name}{suffix}")
     metadata = import_module(f"ops.{name}_metadata{suffix}")
@@ -531,7 +538,7 @@ def _mixed_quant_sparse_flash_mla_metadata_impl(
     has_cmp_kv: bool = True,
 ):
     """Generate the core task table through the external operator package."""
-    _, dsl_metadata = _get_dsl_ops("mixed_quant_sparse_flash_mla")
+    _, dsl_metadata = _get_dsl_ops("mixed_quant_sparse_flash_mla", num_heads_q)
 
     return dsl_metadata(
         ori_topk_length,
@@ -579,7 +586,7 @@ def _mixed_quant_sparse_flash_mla_impl(
     return_softmax_lse=False,
 ):
     """Allocate outputs and pass the original inputs to the external DSL."""
-    dsl_attention, _ = _get_dsl_ops("mixed_quant_sparse_flash_mla")
+    dsl_attention, _ = _get_dsl_ops("mixed_quant_sparse_flash_mla", q.shape[1])
 
     attn_out = torch.empty(q.shape, dtype=torch.bfloat16, device=q.device)
     lse_shape: tuple[int, ...]

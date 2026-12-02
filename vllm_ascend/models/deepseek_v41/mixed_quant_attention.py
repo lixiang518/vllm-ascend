@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import torch
+from vllm.logger import init_logger
 
 from vllm_ascend.ops import packaged_attention as ops
 from vllm_ascend.ops.triton.build_window_indices import (
@@ -19,6 +20,13 @@ from vllm_ascend.ops.triton.quantize_mxfp4_indexer import (
     write_mxfp4_indexer_cache,
 )
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, wait_for_device_metadata
+
+from .small_head_config import physical_query_heads
+
+logger = init_logger(__name__)
+
+_A5_SMLA_QUERY_HEADS = 64
+_A5_SMLA_LOCAL_QUERY_HEADS = (8, 16, 32, _A5_SMLA_QUERY_HEADS)
 
 
 def _common(query, weights, source_cache, source_metadata, compress_ratio, quantized_query, query_scale):
@@ -254,6 +262,8 @@ def qsmla(
     sinks,
     softmax_scale,
     compressed_lengths=None,
+    padded_sinks=None,
+    query_buffer=None,
 ):
     ori_indices, ori_lengths = _resolve_window_indices(q, metadata, window_size)
     has_cmp = cmp_kv is not None
@@ -267,6 +277,43 @@ def qsmla(
     plans = metadata.swa.a5_smla_plans
     if plans is None or ratio not in plans:
         raise RuntimeError(f"A5 MLA plan c{ratio} was not prepared by the metadata builder")
+    local_heads = q.shape[1]
+    if local_heads not in _A5_SMLA_LOCAL_QUERY_HEADS:
+        raise ValueError(f"A5 SMLA supports local query-head counts {_A5_SMLA_LOCAL_QUERY_HEADS}, got {local_heads}")
+    if sinks.numel() != local_heads:
+        raise ValueError("A5 SMLA sink count must match local query heads")
+    if metadata.swa.a5_smla_physical_heads != physical_query_heads(local_heads):
+        raise RuntimeError("A5 MLA metadata/query physical head contracts do not match")
+    logger.info_once(
+        "A5 MLA small-head path: logical_heads=%d, physical_heads=%d", local_heads, physical_query_heads(local_heads)
+    )
+    if local_heads != physical_query_heads(local_heads):
+        # The selected kernel and metadata share a hardware-aligned head tile.
+        # Each head is independent, so discard the padded heads after attention.
+        padded_heads = physical_query_heads(local_heads) - local_heads
+        if query_buffer is None:
+            q = torch.cat((q, q.new_zeros((q.shape[0], padded_heads, q.shape[2]))), dim=1)
+        else:
+            if (
+                query_buffer.shape != (q.shape[0], physical_query_heads(local_heads), q.shape[2])
+                or query_buffer.dtype != q.dtype
+                or query_buffer.device != q.device
+                or not query_buffer.is_contiguous()
+            ):
+                raise ValueError("Prepared A5 query must match the physical-head contract")
+            query_buffer[:, :local_heads].copy_(q)
+            q = query_buffer
+        if padded_sinks is None:
+            sinks = torch.cat((sinks, sinks.new_zeros(padded_heads)), dim=0)
+        else:
+            if (
+                padded_sinks.numel() != physical_query_heads(local_heads)
+                or padded_sinks.dtype != sinks.dtype
+                or padded_sinks.device != sinks.device
+                or not padded_sinks.is_contiguous()
+            ):
+                raise ValueError("Prepared A5 sinks must match the physical-head contract")
+            sinks = padded_sinks
     task_metadata = plans[ratio]
     wait_for_device_metadata(DeviceMetadataStage.ATTENTION, id(task_metadata))
     output, _ = ops.mixed_quant_sparse_flash_mla(
@@ -290,6 +337,8 @@ def qsmla(
         layout_kv="PA_BBND",
         return_softmax_lse=False,
     )
+    if local_heads != physical_query_heads(local_heads):
+        return output[:, :local_heads, :].contiguous()
     return output
 
 
