@@ -14,6 +14,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.parallel_state import get_node_count
 
 from vllm_ascend.ascend_config import AscendCompilationConfig
+from vllm_ascend.device.device_config import is_950
 
 logger = logging.getLogger(__name__)
 
@@ -64,7 +65,7 @@ def initialize_static_kernel_runtime(vllm_config: VllmConfig, *, capture: bool =
 
     from npugraph_ex._acl_concrete_graph.static_kernel import _set_static_kernel_blacklist
 
-    _set_static_kernel_blacklist(list(STATIC_KERNEL_BLACKLIST))
+    _set_static_kernel_blacklist([op for op in STATIC_KERNEL_BLACKLIST if op != "QuantBatchMatmulV3" or not is_950()])
 
 
 def prepare_static_kernels(forward_fn: Callable[[CUDAGraphMode], None], config: AscendCompilationConfig) -> None:
