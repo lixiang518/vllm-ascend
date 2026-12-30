@@ -10,9 +10,9 @@ from typing import Any
 import torch
 from vllm.model_executor.warmup.jit_warmup import kernel_launcher
 from vllm.model_executor.warmup.jit_warmup_triton_helper import LaunchSpec, TritonWarmupTensor
-from vllm.triton_utils import tl, triton
 
 from vllm_ascend.ops.triton.ascend_jit_warmup import AscendTritonJitKernel
+from vllm.triton_utils import tl, triton
 
 _INDEXER_WIDTH = 128
 _GROUP_SIZE = 32
@@ -148,13 +148,13 @@ class QuantizeMxfp4IndexerBatchedKernel(AscendTritonJitKernel["QuantizeMxfp4Inde
     class CompileKey:
         dtype: torch.dtype
 
-    def dispatch(self, *, dtype: torch.dtype) -> QuantizeMxfp4IndexerBatchedKernel.CompileKey:
+    def dispatch(self, *, dtype: torch.dtype) -> "QuantizeMxfp4IndexerBatchedKernel.CompileKey":
         return self.CompileKey(dtype=dtype)
 
-    def get_warmup_keys(self, vllm_config: Any) -> list[QuantizeMxfp4IndexerBatchedKernel.CompileKey]:
+    def get_warmup_keys(self, vllm_config: Any) -> list["QuantizeMxfp4IndexerBatchedKernel.CompileKey"]:
         return self._trace_dispatch(self.dispatch)(dtype=vllm_config.model_config.dtype)
 
-    def warmup_inputs(self, compile_key: QuantizeMxfp4IndexerBatchedKernel.CompileKey) -> dict[str, Any]:
+    def warmup_inputs(self, compile_key: "QuantizeMxfp4IndexerBatchedKernel.CompileKey") -> dict[str, Any]:
         return dict(
             input=TritonWarmupTensor(compile_key.dtype, shape=(32, 128)),
             data=TritonWarmupTensor(torch.uint8, shape=(32, 64)),

@@ -1,4 +1,5 @@
 import math
+import os
 from contextlib import contextmanager
 from contextvars import ContextVar
 from enum import Enum
@@ -439,6 +440,18 @@ def select_moe_comm_method(
         # is a single fused C++ op. This covers both normal model
         # forward and _dummy_run during profile_run.
         moe_comm_type = MoECommType.ALLTOALL
+    elif (
+        moe_comm_policy is MoECommPolicy.CAPACITY_AND_WORLD_SIZE
+        and os.environ.get("VLLM_ASCEND_PCIE_MOE_ALLTOALL") == "1"
+    ):
+        # Variable-split AllToAll synchronizes with the host, so it cannot be
+        # captured. AllGather covers the deployed decode graph sizes on PCIe.
+        gather_for_decode = (
+            os.environ.get("VLLM_ASCEND_PCIE_DECODE_ALLGATHER") == "1"
+            and num_tokens is not None
+            and num_tokens <= 256
+        )
+        moe_comm_type = MoECommType.ALLGATHER if gather_for_decode else MoECommType.ALLTOALL
     elif moe_comm_policy is MoECommPolicy.ALLGATHER:
         moe_comm_type = MoECommType.ALLGATHER
     else:
