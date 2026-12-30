@@ -836,14 +836,24 @@ class AscendConfig:
             )
         self._check_mooncake_c8_kv_cache_quant(vc)
 
-        # enable_shared_expert_dp = val and ep and tp>1
+        # A5 PD Decode keeps shared-expert weights replicated with TP8/EP off.
         from vllm_ascend.utils import enable_sp
 
-        self.enable_shared_expert_dp = (
-            self.enable_shared_expert_dp
-            and vc.parallel_config.enable_expert_parallel
-            and vc.parallel_config.tensor_parallel_size > 1
-        )
+        if os.environ.get("PD_WORKER_ROLE") == "decode" and vc.parallel_config.tensor_parallel_size == 8:
+            # Keep the user's flag: replicated shared weights avoid the TP8
+            # 576-wide SwiGLU input when routed experts run with EP disabled.
+            logger.info(
+                "PD Decode shared expert: tp=%d ep=%s enabled=%s",
+                vc.parallel_config.tensor_parallel_size,
+                vc.parallel_config.enable_expert_parallel,
+                self.enable_shared_expert_dp,
+            )
+        else:
+            self.enable_shared_expert_dp = (
+                self.enable_shared_expert_dp
+                and vc.parallel_config.enable_expert_parallel
+                and vc.parallel_config.tensor_parallel_size > 1
+            )
         # FlashComm remains the SP MoE switch on Ascend.
         effective_flashcomm = validate_additional_config_bool(
             (vc.additional_config or {}).get("enable_flashcomm1", False),

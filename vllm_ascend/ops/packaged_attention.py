@@ -24,7 +24,6 @@ def _get_dsl_ops(name: str, query_heads: int = 64):
     """Load matching compute and metadata APIs from the operator package."""
     if name == "mixed_quant_sparse_flash_mla" and query_heads == 16:
         from cannbotdsl.aot import register_directory
-
         register_directory("/root/bench950/opt-20261201/aot-pitched")
         compute = import_module("ops_trial16.mixed_quant_sparse_flash_mla")
         metadata = import_module("ops_trial16.mixed_quant_sparse_flash_mla_metadata")

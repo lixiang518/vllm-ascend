@@ -319,6 +319,26 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
                 "w2_weight": tuple(layer.w2_weight.data.shape),
                 "w2_weight_scale": tuple(layer.w2_weight_scale.data.shape),
             }
+        # TP8 splits DeepSeek's 2304 channels into 288 per gate/up shard.
+        # The MX SwiGLU operator requires the concatenated width to divide 128.
+        # Preserve the gate/up boundary: [gate, zero32, up, zero32], not tail padding.
+        if (self.group_size == 32
+                and tuple(layer.w13_weight.shape[1:]) == (576, 2560)
+                and layer.w2_weight.shape[-1] == 144):
+            for name in ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale"):
+                param = getattr(layer, name)
+                weight = param.data.view(torch.uint8)
+                fill = 127 if name.endswith("_scale") else 0
+                if name.startswith("w13"):
+                    gate, up = weight.chunk(2, dim=1)
+                    padding = weight.new_full((weight.size(0), 32, weight.size(2)), fill)
+                    padded = torch.cat((gate, padding, up, padding), dim=1)
+                else:
+                    width = 1 if name.endswith("_scale") else 16
+                    padding = weight.new_full((weight.size(0), weight.size(1), width), fill)
+                    padded = torch.cat((weight, padding), dim=2)
+                param.data = padded.view(param.dtype)
+            layer._mxfp4_tp8_padded = True
         g, n, k = layer.w13_weight_scale.shape
         layer.w13_weight_scale.data = layer.w13_weight_scale.data.reshape(g, n, k // 2, 2)
         g, n, k = layer.w2_weight_scale.shape
@@ -394,9 +414,22 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             layer.w13_weight.data = layer.w13_weight.data.view(torch.uint8)
         layer.w2_weight.data = torch_npu.npu_format_cast(layer.w2_weight.data, 2)
         orig_shapes = layer._mxfp4_original_shapes
-        layer.w13_weight_scale.data = layer.w13_weight_scale.data.transpose(-3, -2).reshape(
-            orig_shapes["w13_weight_scale"]
-        )
+        w13_scale = layer.w13_weight_scale.data.transpose(-3, -2).flatten(start_dim=-2)
+        if getattr(layer, "_mxfp4_tp8_padded", False):
+            # Undo the gate/up padding before the next checkpoint load.
+            gate_width = orig_shapes["w13_weight"][1] // 2
+            padded_gate_width = layer.w13_weight.size(1) // 2
+            layer.w13_weight.data = torch.cat((
+                layer.w13_weight.data[:, :gate_width],
+                layer.w13_weight.data[:, padded_gate_width:padded_gate_width + gate_width],
+            ), dim=1).contiguous()
+            w13_scale = torch.cat((
+                w13_scale[:, :gate_width],
+                w13_scale[:, padded_gate_width:padded_gate_width + gate_width],
+            ), dim=1).contiguous()
+            layer.w2_weight.data = layer.w2_weight.data[..., :orig_shapes["w2_weight"][-1]].contiguous()
+            layer._mxfp4_tp8_padded = False
+        layer.w13_weight_scale.data = w13_scale.reshape(orig_shapes["w13_weight_scale"])
         orig_w2_scale_shape = orig_shapes["w2_weight_scale"]
         w2_scale = layer.w2_weight_scale.data.transpose(-3, -2).reshape(*orig_w2_scale_shape[:-1], -1)
         # process_weights_after_loading may have appended one zero scale group to
