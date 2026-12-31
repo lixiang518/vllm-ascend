@@ -1,0 +1,21 @@
+--- a/launch.py
++++ b/launch.py
+@@ -108,5 +108,5 @@
+     bind = env.get('GLM_BIND_HOST', '::' if ':' in node_ip else '0.0.0.0')
+     local = '::1' if ':' in bind else '127.0.0.1'
+-    runtime = Path(env.get('GLM_RUNTIME_DIR', '/opt/glm-tune-6c4a/final5/logs'))
++    runtime = Path(env.get('GLM_RUNTIME_DIR', '/opt/glm-tune-6c4a/release5/logs'))
+     defaults = {
+         'ASCEND_TRANSFER_TIMEOUT': '10000', 'HCCL_BUFFSIZE': '1024',
+@@ -194,4 +194,5 @@
+         if engine_role == 'decode':
+             child_env['VLLM_ENABLE_RESPONSES_API_STORE'] = '1'
++            child_env['PYTHONPATH'] = '/opt/glm-tune-6c4a/fast/bootstrap:' + child_env['PYTHONPATH']
+         if rdma_ip and not env.get('ASCEND_LOCAL_COMM_RES'):
+             child_env['ASCEND_LOCAL_COMM_RES'] = json.dumps({'version': '1.3', 'net_instance_id': f'glm53-{engine_role}-{name}', 'endpoint_list': [{'protocol': 'roce', 'comm_id': rdma_ip, 'placement': 'host'}]})
+@@ -288,4 +289,4 @@
+             child_env['GLM_READY_URLS'] = json.dumps(plan['ready_urls'])
+         print(f'[glm53] start {spec["name"]}: {shlex.join(spec["argv"])}', flush=True)
+-        proc = subprocess.Popen(spec['argv'], env=child_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True, text=True, bufsize=1)
++        proc = subprocess.Popen(spec['argv'], env=child_env, cwd='/opt/glm-tune-6c4a/fast/decode' if spec['name'] == 'd' else None, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True, text=True, bufsize=1)
+         children.append((spec['name'], proc))

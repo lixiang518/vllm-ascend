@@ -1,0 +1,71 @@
+--- a/launch.py
++++ b/launch.py
+@@ -1,4 +1,4 @@
+-"""16-NPU GLM-5.3: one PP2 PCP4 TP1 P, one DP1 TP8 D (EP disabled)."""
++"""16-NPU GLM-5.3: one PP2 PCP4 TP1 P, one DP4 TP2 EP8 D."""
+ from __future__ import annotations
+
+ import argparse
+@@ -87,9 +87,6 @@
+     env['GLM_PD_ROLE'] = role
+     if role == 'local':
+         env.pop('GLM_PD_AUTO', None)
+-        env.update(MAX_MODEL_LEN='135000', P_MAX_NUM_BATCHED_TOKENS='8192',
+-                   D_MAX_NUM_BATCHED_TOKENS='384', P_MAX_NUM_SEQS='32',
+-                   D_MAX_NUM_SEQS='32', HCCL_BUFFSIZE='200')
+         if env.get('GLM_DECODE_HOST') or env.get('GLM_DECODE_PORT'):
+             raise ValueError('Local 1P1D uses GLM_D_ENGINE_PORT; remove cross-node GLM_DECODE_HOST/GLM_DECODE_PORT')
+     automatic = env.get('GLM_PD_AUTO') == '1'
+@@ -152,8 +149,6 @@
+         reserve(name + '-kv', range(kv_port, kv_port + pp * pcp * tp * dp + dp))
+         reserve(name + '-dp-rpc', [rpc_port])
+         additional = dict(base_additional, enable_shared_expert_dp=(engine_role == 'decode'))
+-        if role == 'local' and engine_role == 'prefill':
+-            additional['enable_pcp_o_proj_weight_sharding'] = False
+         if engine_role == 'decode':
+             additional.update({'ascend_compilation_config': {'enable_static_kernel': True, 'enable_super_kernel': False},
+                                'finegrained_tp_config': {'lmhead_tensor_parallel_size': 1, 'oproj_tensor_parallel_size': 1, 'embedding_tensor_parallel_size': 1, 'mlp_tensor_parallel_size': 1}})
+@@ -168,8 +163,7 @@
+                 '--data-parallel-address', node_ip, '--data-parallel-rpc-port', str(rpc_port),
+                 '--quantization', 'ascend', '--kv-cache-dtype', 'fp8', '--attention-config', '{"indexer_kv_dtype":"fp8"}',
+                 '--additional-config', json.dumps(additional), '--kv-transfer-config', json.dumps(kv),
+-                '--speculative-config', json.dumps({'num_speculative_tokens': speculative, 'method': 'deepseek_mtp', 'enforce_eager': True,
+-                                                   'draft_sample_method': 'probabilistic' if engine_role == 'decode' else 'greedy'}),
++                '--speculative-config', json.dumps({'num_speculative_tokens': speculative, 'method': 'deepseek_mtp', 'enforce_eager': True}),
+                 '--max-model-len', str(number(env, 'MAX_MODEL_LEN', 524288)),
+                 '--max-num-batched-tokens', str(number(env, 'P_MAX_NUM_BATCHED_TOKENS' if engine_role == 'prefill' else 'D_MAX_NUM_BATCHED_TOKENS', 8192 if engine_role == 'prefill' else 256)),
+                 '--max-num-seqs', str(number(env, 'P_MAX_NUM_SEQS' if engine_role == 'prefill' else 'D_MAX_NUM_SEQS', 32 if engine_role == 'prefill' else 16)),
+@@ -180,16 +174,14 @@
+             argv += ['--enforce-eager', '--enable-prompt-tokens-details', '--enable-expert-parallel']
+         else:
+             # Responses state lives in the HTTP process, not in the DP engines.
+-            argv += ['--api-server-count', '1', '--compilation-config', json.dumps({'cudagraph_mode': 'FULL_DECODE_ONLY', 'decode_cudagraph_capture_request_sizes': list(range(1, 9)),
+-                'prefill_cudagraph_capture_token_sizes': list(range(6, 49, 6))})]
++            # One frontend serves all four DP ranks and preserves ID lookup.
++            argv += ['--api-server-count', '1', '--compilation-config', json.dumps({'cudagraph_mode': 'FULL_DECODE_ONLY', 'cudagraph_capture_sizes': [1, 2, 4, 8, 16, 32]})]
+         child_env = dict(defaults, ASCEND_RT_VISIBLE_DEVICES=','.join(map(str, device_ids)),
+                          VLLM_DP_MASTER_IP=node_ip, VLLM_DP_MASTER_PORT=str(rpc_port + 1),
+                          VLLM_PP_LAYER_PARTITION=partition if pp == 2 else str(layers),
+                          VLLM_ASCEND_PCIE_DECODE_ALLGATHER='0' if engine_role == 'prefill' else '1')
+         if engine_role == 'decode':
+             child_env['VLLM_ENABLE_RESPONSES_API_STORE'] = '1'
+-            if role == 'local':
+-                child_env['PYTHONPATH'] = str(HERE / 'bootstrap') + ':' + child_env['PYTHONPATH']
+         if rdma_ip and not env.get('ASCEND_LOCAL_COMM_RES'):
+             child_env['ASCEND_LOCAL_COMM_RES'] = json.dumps({'version': '1.3', 'net_instance_id': f'glm53-{engine_role}-{name}', 'endpoint_list': [{'protocol': 'roce', 'comm_id': rdma_ip, 'placement': 'host'}]})
+         reserve(name + '-dp-master', [rpc_port + 1])
+@@ -286,13 +278,7 @@
+         if spec['name'] == 'proxy':
+             child_env['GLM_READY_URLS'] = json.dumps(plan['ready_urls'])
+         print(f'[glm53] start {spec["name"]}: {shlex.join(spec["argv"])}', flush=True)
+-        cwd = None
+-        if spec['name'] == 'd' and plan['role'] == 'local':
+-            cwd = runtime.resolve().parent / 'glm53-decode-cache'
+-            cwd.mkdir(mode=0o700, parents=True, exist_ok=True)
+-            if cwd.is_symlink() or cwd.stat().st_uid != os.geteuid() or cwd.stat().st_mode & 0o022:
+-                raise RuntimeError(f'Unsafe decode cache directory: {cwd}')
+-        proc = subprocess.Popen(spec['argv'], cwd=cwd, env=child_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True, text=True, bufsize=1)
++        proc = subprocess.Popen(spec['argv'], env=child_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True, text=True, bufsize=1)
+         children.append((spec['name'], proc))
+
+         def copy_log():

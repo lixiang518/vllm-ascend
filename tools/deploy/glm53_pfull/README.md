@@ -47,3 +47,22 @@ python3 bench.py --data /data/cases.json --base-url http://127.0.0.1:8000 \
 ```
 
 CPU 回归使用 Python 3.12，在本目录安装 requests、httpx、regex、fastapi、uvicorn 后执行 `python3 -m unittest -v test_pfull`。
+
+## 12/31 历史修改复核
+
+设备离线，pfull 仍是默认还原版。fast_boot.py 与留存源码逐字节一致。历史 K5 和启动加速修改保存在 history 下，仅用于审计。以下操作在临时副本还原早期参考文件，再回放两份历史修改，不要对 pfull 入口直接应用。
+
+```bash
+set -e
+here="$PWD"
+copy=$(mktemp -d)
+cp launch.py "$copy/"
+cd "$copy"
+git apply "$here/history/reference.patch"
+echo 'd7ccd0188457882e1591ee3c670c5c1e8620dba96322b8dcfaf299613850699c  launch.py' | sha256sum -c -
+git apply "$here/history/final5.patch"
+git apply -C1 "$here/history/fast-start.patch"
+echo 'e64e387274d040889135693bb81d321c54204f2e268ec96cc8d45e890b481990  launch.py' | sha256sum -c -
+```
+
+参考文件与历史补丁上下文中的 HCCL_BUFFSIZE 不同，第一处仅使用一行上下文。历史热启动日志记录的 launch.py 摘要以 861157d0 开头，和上述参考重建结果不同。该日志未绑定 pfull 测量。不得据此宣称已还原原机的逐字节副本。默认 pfull 另包含 Prefill 关闭输出投影权重分片、可迁移缓存目录及权限检查。复核通过了四项 CPU 测试，未进行新一轮 NPU 验收。
