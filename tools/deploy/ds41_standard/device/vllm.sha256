@@ -1,0 +1,2 @@
+3e0e08c242cd1d2f40b9468decaea2416a18cfc2bb136a9c512500cb4d59abaa  vllm/multimodal/inputs.py
+8b0513f4daa628dbdb9d5dd6b0a2b547f043fd68c3fee8d011f3b817b36903ab  vllm/v1/worker/gpu/mm/encoder_runner.py

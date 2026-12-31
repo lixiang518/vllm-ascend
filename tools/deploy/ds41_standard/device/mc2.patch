@@ -1,0 +1,11 @@
+--- a/config/platform.json
++++ b/config/platform.json
+@@ -123,7 +123,7 @@
+     "--renderer-num-workers",
+     "4",
+     "--additional-config",
+-    "{\"multistream_engram_overlap\":false,\"enable_prefill_mc2\":false,\"multistream_overlap_shared_expert\":true,\"enable_shared_expert_dp\":true,\"enable_fused_mc2\":0,\"weight_nz_mode\":2,\"ascend_compilation_config\":{\"enable_npugraph_ex\":false,\"enable_static_kernel\":false,\"enable_super_kernel\":false}}",
++    "{\"multistream_engram_overlap\":false,\"enable_prefill_mc2\":true,\"multistream_overlap_shared_expert\":true,\"enable_shared_expert_dp\":true,\"enable_fused_mc2\":0,\"weight_nz_mode\":2,\"ascend_compilation_config\":{\"enable_npugraph_ex\":false,\"enable_static_kernel\":false,\"enable_super_kernel\":false}}",
+     "--speculative-config",
+     "{\"method\":\"dspark\",\"num_speculative_tokens\":7,\"draft_sample_method\":\"probabilistic\",\"rejection_sample_method\":\"block\",\"enforce_eager\":true}",
+     "--long-prefill-token-threshold",

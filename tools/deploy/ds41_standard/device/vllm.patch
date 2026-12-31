@@ -1,0 +1,64 @@
+--- a/vllm/multimodal/inputs.py
++++ b/vllm/multimodal/inputs.py
+@@ -320,7 +320,12 @@
+             return x
+         if pin_memory and x.is_cpu and not (x.is_pinned() and _is_dense(x)):
+             # Ensure tensor is pinned and dense for non_blocking H2D copy.
+-            x = x.new_empty(x.shape, pin_memory=True).copy_(x)
++            # Some host drivers cannot satisfy pinned allocations; fall back
++            # to a pageable copy instead of failing startup.
++            try:
++                x = x.new_empty(x.shape, pin_memory=True).copy_(x)
++            except (RuntimeError, OSError):
++                pass
+         return x.to(device=device, non_blocking=True)
+
+     return json_map_leaves(_h2d, tensors)
+@@ -497,8 +502,14 @@
+             # processor handed it over by IPC). Pinning is a host-memory
+             # concept, and `pin_memory()` rejects device tensors outright.
+             pin_memory = False
+-        out = self._reduce_data(batch, pin_memory=pin_memory)
+-        return _nested_tensors_h2d(out, device=device, pin_memory=pin_memory)
++        try:
++            out = self._reduce_data(batch, pin_memory=pin_memory)
++            return _nested_tensors_h2d(out, device=device, pin_memory=pin_memory)
++        except (RuntimeError, OSError):
++            if not pin_memory:
++                raise
++            out = self._reduce_data(batch, pin_memory=False)
++            return _nested_tensors_h2d(out, device=device, pin_memory=False)
+
+
+ @dataclass(frozen=True, kw_only=True)
+--- a/vllm/v1/worker/gpu/mm/encoder_runner.py
++++ b/vllm/v1/worker/gpu/mm/encoder_runner.py
+@@ -136,7 +136,7 @@
+             dummy_modality,
+         )
+
+-        dummy_encoder_outputs = self.execute_mm_encoder(dummy_mm_inputs)
++        dummy_encoder_outputs = self.execute_mm_encoder(dummy_mm_inputs, pin_memory=False)
+
+         sanity_check_mm_encoder_outputs(
+             dummy_encoder_outputs,
+@@ -148,14 +148,17 @@
+
+     @torch.inference_mode()
+     def execute_mm_encoder(
+-        self, mm_kwargs: list[tuple[str, MultiModalKwargsItem]]
++        self,
++        mm_kwargs: list[tuple[str, MultiModalKwargsItem]],
++        *,
++        pin_memory: bool = PIN_MEMORY,
+     ) -> list[torch.Tensor]:
+         # Stable-sort items by modality so each modality is encoded in as few
+         # batches as possible. The returned outputs are restored to input order.
+         order = sorted(range(len(mm_kwargs)), key=lambda i: mm_kwargs[i][0])
+         encoder_outputs: list[torch.Tensor] = []
+         for modality, num_items, mm_kwargs_batch in group_and_batch_mm_kwargs(
+-            [mm_kwargs[i] for i in order], device=self.device, pin_memory=PIN_MEMORY
++            [mm_kwargs[i] for i in order], device=self.device, pin_memory=pin_memory
+         ):
+             cg_manager = self.cudagraph_manager
+             cudagraph_output = (

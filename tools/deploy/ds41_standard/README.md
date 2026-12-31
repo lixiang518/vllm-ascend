@@ -58,3 +58,18 @@ python3 bench.py --data /data/glm52_eval_cases_30.json --base-url http://127.0.0
 - DeepSeek 实现提交（Indexer MXFP4 batch、A5 attention、静态核与 native gating map、QR contract 测试、A5 验证文档、README 依赖说明）来自设备仓库 HEAD `746ae5b`（其开发基于 `92dc7c5`）；在 `f76408c` 上重放后，与 `DeepseekV4.1Flash-UBX` 的代码差异与 `92dc7c5..f76408c` 上游差异一致。
 - 设备工作区 6 个未提交修改文件已快照：`vllm_ascend/ascend_config.py`、`vllm_ascend/ascend_forward_context.py`、`vllm_ascend/ops/packaged_attention.py`、`vllm_ascend/ops/triton/quantize_mxfp4_indexer.py`、`vllm_ascend/quantization/methods/w4a8/w4a8_mxfp4.py`、`vllm_ascend/quantization/methods/w8a8/w8a8_mxfp8.py`。
 - 部署与基线数据对应 2026-12-30 e519 标卡实测（`baseline_restart`，1 轮预热 + 2 轮正式计分，28 条业务用例，seed 123，每轮独立 `cache_salt`，含预热 336/336 成功）。测试结束后设备已恢复该基线配置并保持健康。
+
+## 12/31 设备复核
+
+本分支保留标卡既有上游提交和 12/30 已测配置。设备实际基于 746ae5ba，两个 DeepSeek 设备的插件树完全相同。六个本地修改文件已一致。标卡分支的 vllm_ascend 和 csrc 相对设备有 22 个内容差异及 1 个分支新增文件，来自上游版本差异。需要逐文件复现时，在独立目录检出本仓库提交 4c623710c074c13aa347ae5eb79b2b755502fd54 的插件树，使用本分支 tools/deploy/ds41_standard 的部署目录，勿使用 UBX 启动器。可用下列命令在插件副本中校验。
+
+```bash
+# 在标卡分支的仓库根目录中运行，目标目录须尚不存在
+archive="$PWD/tools/deploy/ds41_standard/device"
+git worktree add --detach ../ds41-device 4c623710c074c13aa347ae5eb79b2b755502fd54
+(cd ../ds41-device && sha256sum -c "$archive/plugin.sha256")
+```
+
+device/vllm.patch 保存 vLLM 0.34 外部项目中两个主机内存回退修改。在 vLLM 源码根目录用 device/vllm.sha256 检查，已匹配则不再应用。否则先执行 git apply --check，再应用并复验。device/runtime.sha256 用于在 /vllm-workspace/upgrade-v034 核对运行依赖，不包含运行二进制。
+
+设备当前 Prefill 实际开启 MC2，12/30 基线关闭。仅复现 12/31 配置时在本目录的独立副本执行 `git apply device/mc2.patch`。设备平台文件中的模型默认值为 Flash-1017，进程加载 Flash-1214，归档以有效模型为准。部署时按上文设置真实模型源。上述基线分数不能归给启用 MC2 的配置。
