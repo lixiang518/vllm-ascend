@@ -1,0 +1,153 @@
+--- a/proxy_fair.py
++++ b/proxy_fair.py
+@@ -404,6 +404,53 @@
+     return f"{build_server_url(host, port)}/v1"
+
+
++def multilevel_keys(data):
++    # Routing hints only. Never modify the request, engine cache_salt or token IDs.
++    messages = data.get("messages")
++    if not isinstance(messages, list) or not messages:
++        return ()
++    digest = hashlib.sha256()
++    def feed(value):
++        raw = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
++        digest.update(len(raw).to_bytes(8, "big"))
++        digest.update(raw)
++    feed([data.get(k) for k in ("model", "cache_salt", "tools", "tool_choice",
++                               "chat_template", "chat_template_kwargs", "documents")])
++    keys = []
++    remaining = 131072
++    for message in messages[:64]:
++        if not isinstance(message, dict):
++            break
++        content = message.get("content")
++        if isinstance(content, list):
++            if not all(isinstance(x, dict) and x.get("type") == "text"
++                       and isinstance(x.get("text"), str) for x in content):
++                break
++            content = json.dumps(content, ensure_ascii=False, separators=(",", ":"))
++        if not isinstance(content, str):
++            break
++        feed({k:v for k,v in message.items() if k != "content"})
++        feed(type(message["content"]).__name__)
++        start = 0
++        for end in (1024, 4096, 16384, 32768, 65536, 131072):
++            if end > min(remaining, len(content)):
++                break
++            feed(content[start:end])
++            keys.append(digest.digest())
++            start = end
++        if len(content) > remaining:
++            break
++        remaining -= len(content)
++        feed(content[start:])
++        if len(content) >= 128 or keys:
++            keys.append(digest.digest())
++    coarse = prefix_route_key(data)
++    if coarse:
++        scoped = hashlib.sha256(json.dumps([data.get("cache_salt"),coarse]).encode()).digest()
++        return (scoped,) + tuple(keys[-96:])
++    return tuple(keys[-96:])
++
++
+ class SharedProxyScheduler:
+     """Centralized mutable scheduling state shared by all uvicorn workers.
+
+@@ -414,7 +461,10 @@
+
+     def __init__(self, prefiller_instances, decoder_instances):
+         self._lock = threading.RLock()
+-        self._admitted = set()
++        self._admitted = {}
++        self._limit = int(os.getenv("PD_P_SLOTS_PER_ENGINE", "1"))
++        if self._limit not in (1, 2, 3, 4):
++            raise ValueError("PD_P_SLOTS_PER_ENGINE must be 1..4")
+         self._prefix_home = OrderedDict()
+         self.request_num = 0
+         self.waiting_nodes: dict[str, tuple[str, tuple[str, int], int]] = {}
+@@ -577,26 +627,41 @@
+             healthy = pool.servers.keys() - pool.tainted
+             if not healthy:
+                 raise RuntimeError("No healthy prefill instance")
+-            free = healthy - self._admitted
++            free = {k for k in healthy if self._admitted.get(k, 0) < self._limit}
+             if not free:
+                 return None
+-            home = self._prefix_home.get(hint)
++            # Prefer an idle engine over occupying its peer twice. No affinity waits.
++            minimum = min(self._admitted.get(k, 0) for k in free)
++            free = {k for k in free if self._admitted.get(k, 0) == minimum}
++            if isinstance(hint, tuple):
++                home = next((self._prefix_home[h] for h in reversed(hint)
++                             if self._prefix_home.get(h) in free), None)
++            else:
++                home = self._prefix_home.get(hint)
+             key = home if home in free else min(free, key=lambda k: (
+                 self._priority(role, pool.servers[k], k), pool.servers[k].heap_seq, pool.servers[k].ordinal))
+-            if hint:
++            if hint and not isinstance(hint, tuple):
+                 self._prefix_home.pop(hint, None)
+                 if len(self._prefix_home) >= 2048:
+                     self._prefix_home.popitem(last=False)
+                 self._prefix_home[hint] = key
+-            self._admitted.add(key)
++            self._admitted[key] = minimum + 1
+             pool.servers[key].active_kv_cache += load
+             self._push_heap(role, key)
+             self.request_num += int(initial)
+             return {"key": key, "host": pool.servers[key].host, "port": pool.servers[key].port}
+
+-    def end_prefill_compute(self, key):
++    def end_prefill_compute(self, key, learned=()):
+         with self._lock:
+-            self._admitted.discard(key)
++            if self._admitted[key] == 1:
++                del self._admitted[key]
++            else:
++                self._admitted[key] -= 1
++            for h in learned:
++                self._prefix_home[h] = key
++                self._prefix_home.move_to_end(h)
++                if len(self._prefix_home) > 16384:
++                    self._prefix_home.popitem(last=False)
+
+     def begin_request(self, load: float, affinity_key: str | None = None) -> dict[str, Any]:
+         """Pick a prefiller, reserve KV pressure, and count this as an active request."""
+@@ -920,6 +985,9 @@
+         help="Log level for the proxy server.",
+     )
+     args = parser.parse_args()
++    if os.getenv("PD_MULTI_PREFIX") == "1" or os.getenv("PD_P_SLOTS_PER_ENGINE", "1") != "1":
++        if not args.prefill_compute_slots or args.workers != 1 or args.enable_prefill_affinity:
++            parser.error("P0 requires --prefill-compute-slots, one worker and no conversation override")
+     if args.prefill_compute_slots and args.workers != 1:
+         parser.error("--prefill-compute-slots requires --workers 1")
+     if len(args.prefiller_hosts) != len(args.prefiller_ports):
+@@ -1220,6 +1288,9 @@
+         if args.workers != 1:
+             raise RuntimeError("Prefill compute slots require one proxy worker")
+         hint = conversation_affinity_key(req_data) if args.enable_prefill_affinity else prefix_route_key(req_data)
++        learned = ()
++        if os.getenv("PD_MULTI_PREFIX") == "1" and not args.enable_prefill_affinity:
++            hint = multilevel_keys(req_data)
+         prefiller = await runtime.admit_prefill(prefiller_score, count_prefill, hint)
+     elif args.enable_prefill_affinity:
+         prefiller = await runtime.schedule(pick_prefill, prefiller_score, conversation_affinity_key(req_data))
+@@ -1241,13 +1312,15 @@
+         response_json = response.json()
+         if not isinstance(response_json, dict):
+             raise ValueError("Invalid prefill response")
++        if gated and isinstance(hint, tuple) and "error" not in response_json:
++            learned = hint
+     except (Exception, asyncio.CancelledError):
+         with anyio.CancelScope(shield=True):
+             await _abort_prefill_selection(runtime, prefiller_key, prefiller_score, is_initial_request=count_prefill)
+         raise
+     finally:
+         if gated:
+-            runtime.scheduler.end_prefill_compute(prefiller_key)
++            runtime.scheduler.end_prefill_compute(prefiller_key, learned)
+             runtime.compute_free.set()
+             logger.info("P_SLOT port=%d wait_ms=%.3f compute_ms=%.3f", prefiller["port"],
+                         (started - before) * 1000, (time.monotonic() - started) * 1000)
